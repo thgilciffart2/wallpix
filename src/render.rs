@@ -99,6 +99,22 @@ fn fill_bg(out: &mut [u8], bg_px: [u8; 4]) {
     });
 }
 
+struct BandScratch {
+    resizer: Resizer,
+    tile: Vec<Pixel>,
+    scaled: Vec<Pixel>,
+}
+impl BandScratch {
+    fn new() -> Self {
+        Self {
+            resizer: Resizer::new(),
+            tile: Vec::new(),
+            scaled: Vec::new(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_band(
     src: &Source,
     src_rect: Rect,
@@ -109,6 +125,8 @@ fn render_band(
     out_w: u32,
     dx0: u32,
     bg: [f32; 3],
+    parallel_extract: bool,
+    scratch: &mut BandScratch,
     out_band: &mut [u8],
 ) -> Result<()> {
     let [sw, sh] = src.size();
@@ -129,13 +147,19 @@ fn render_band(
     let tw = (tx1 - tx0).max(1);
     let th = (ty1 - ty0).max(1);
 
-    let tile = src.extract_region(tx0, ty0, tw, th);
-    let input = ImageRef::new(tw, th, bytemuck::cast_slice(&tile), PixelType::F32x4)?;
-    let mut scaled = vec![[0f32; 4]; dw as usize * bh as usize];
+    src.extract_region_into(tx0, ty0, tw, th, parallel_extract, &mut scratch.tile);
+    let input = ImageRef::new(
+        tw,
+        th,
+        bytemuck::cast_slice(&scratch.tile),
+        PixelType::F32x4,
+    )?;
+    scratch.scaled.clear();
+    scratch.scaled.resize(dw as usize * bh as usize, [0f32; 4]);
     let mut output = Image::from_slice_u8(
         dw,
         bh,
-        bytemuck::cast_slice_mut(&mut scaled),
+        bytemuck::cast_slice_mut(&mut scratch.scaled),
         PixelType::F32x4,
     )?;
     let rel_x = (x - tx0 as f64).clamp(0.0, tw as f64);
@@ -146,12 +170,13 @@ fn render_band(
         .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
         .use_alpha(false)
         .crop(rel_x, rel_y, rel_w, rel_h);
-    Resizer::new().resize(&input, &mut output, &options)?;
+    scratch.resizer.resize(&input, &mut output, &options)?;
 
     let out_stride = out_w as usize * 4;
     let x_off = dx0 as usize * 4;
-    for (j, row) in scaled.chunks_exact(dw as usize).enumerate() {
-        let dst_row = &mut out_band[j * out_stride + x_off..j * out_stride + x_off + dw as usize * 4];
+    for (j, row) in scratch.scaled.chunks_exact(dw as usize).enumerate() {
+        let dst_row =
+            &mut out_band[j * out_stride + x_off..j * out_stride + x_off + dw as usize * 4];
         for (p, &s) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(row) {
             *p = composite(s, bg);
         }
@@ -257,24 +282,54 @@ pub fn render(src: &Source, size: Size, opt: &Options, saved: Option<Crop>) -> R
     let active_slice = &mut out[dy0 as usize * out_stride..(dy0 + dh) as usize * out_stride];
 
     let threads = rayon::current_num_threads();
-    let bands = if threads > 1 && dh >= 128 && (dw as usize * dh as usize) >= 120_000 {
-        threads.min((dh / 64) as usize).max(1)
-    } else {
-        1
-    };
+    let parallel_bands = threads > 1 && dh >= 128 && (dw as usize * dh as usize) >= 120_000;
 
-    if bands == 1 {
-        render_band(src, rect, dw, dh, 0, dh, w, dx0, bg, active_slice)?;
-    } else {
-        let rows_per_band = (dh as usize).div_ceil(bands);
+    if parallel_bands {
+        // Use compact 64-row bands and reuse one BandScratch per Rayon thread
+        // (immediately dropped when render() returns) to keep peak scratch RAM low
+        // and L3 cache hit rate high.
+        let rows_per_band = 64usize;
         active_slice
             .par_chunks_mut(rows_per_band * out_stride)
             .enumerate()
-            .try_for_each(|(idx, band_buf)| {
+            .try_for_each_init(BandScratch::new, |scratch, (idx, band_buf)| {
                 let by0 = (idx * rows_per_band) as u32;
                 let bh = (band_buf.len() / out_stride) as u32;
-                render_band(src, rect, dw, dh, by0, bh, w, dx0, bg, band_buf)
+                render_band(
+                    src, rect, dw, dh, by0, bh, w, dx0, bg, false, scratch, band_buf,
+                )
             })?;
+    } else if (rw * rh) > 4_000_000.0 && dh >= 64 {
+        // Process huge-source thumbnails sequentially in strips so the temporary
+        // float tile stays small while still parallelizing linearization per strip.
+        let rows_per_band = (dh as usize).div_ceil(4).max(32);
+        let mut scratch = BandScratch::new();
+        for (idx, band_buf) in active_slice
+            .chunks_mut(rows_per_band * out_stride)
+            .enumerate()
+        {
+            let by0 = (idx * rows_per_band) as u32;
+            let bh = (band_buf.len() / out_stride) as u32;
+            render_band(
+                src, rect, dw, dh, by0, bh, w, dx0, bg, true, &mut scratch, band_buf,
+            )?;
+        }
+    } else {
+        let mut scratch = BandScratch::new();
+        render_band(
+            src,
+            rect,
+            dw,
+            dh,
+            0,
+            dh,
+            w,
+            dx0,
+            bg,
+            true,
+            &mut scratch,
+            active_slice,
+        )?;
     }
     Ok(out)
 }
@@ -400,7 +455,22 @@ mod tests {
         let multi = render(&s, [640, 360], &opt, None).unwrap();
         let mut single = vec![0u8; 640 * 360 * 4];
         let rect = Crop::default().rect([800, 600], [640, 360]).unwrap();
-        render_band(&s, rect, 640, 360, 0, 360, 640, 0, [0.0; 3], &mut single).unwrap();
+        let mut scratch = BandScratch::new();
+        render_band(
+            &s,
+            rect,
+            640,
+            360,
+            0,
+            360,
+            640,
+            0,
+            [0.0; 3],
+            true,
+            &mut scratch,
+            &mut single,
+        )
+        .unwrap();
         let max_diff = multi
             .iter()
             .zip(&single)

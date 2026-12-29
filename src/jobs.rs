@@ -1,5 +1,6 @@
 use crate::{
-    cache::{self, Kind},
+    buffer::FrameData,
+    cache::{self, Kind, RAW_HEADER_LEN},
     crop::{self, Crop, Size, Store},
     decode::{self, Source},
     ipc::{self, Request},
@@ -10,15 +11,15 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    fs,
+    fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
     },
     thread,
-    time::Instant,
 };
 use tempfile::TempPath;
 
@@ -34,9 +35,10 @@ pub struct Queue {
 impl Queue {
     pub fn start() -> Arc<Self> {
         let pool = Arc::new(Self::default());
-        // 2 dedicated interactive workers (priorities 0..=1) so `set` / `edit_begin`
-        // NEVER stall behind a burst of background gallery thumbnails or prewarms.
-        for interactive_only in [true, false, false] {
+        // 1 dedicated interactive worker (priorities 0..=1) + 1 general worker (0..=2)
+        // so `set` / `edit_begin` / `edit_render` never stall behind gallery thumbnails
+        // while keeping thread/arena overhead minimal.
+        for interactive_only in [true, false] {
             let pool = pool.clone();
             thread::spawn(move || {
                 loop {
@@ -64,6 +66,51 @@ impl Queue {
     }
 }
 
+/// Serializes heavy cold decodes (+ renders) to 1 at a time so concurrent 12 MP HEIC
+/// decodes cannot multiply peak RSS or thrash CPU cores. Interactive jobs jump ahead
+/// of queued background jobs (`thumb` / `prewarm`).
+#[derive(Default)]
+struct DecodeGate {
+    state: Mutex<DecodeGateState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct DecodeGateState {
+    busy: bool,
+    interactive_waiters: usize,
+}
+
+struct DecodeGuard<'a>(&'a DecodeGate);
+
+impl Drop for DecodeGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock().unwrap();
+        s.busy = false;
+        self.0.cv.notify_all();
+    }
+}
+
+impl DecodeGate {
+    fn lock(&self, interactive: bool) -> DecodeGuard<'_> {
+        let mut s = self.state.lock().unwrap();
+        if interactive {
+            s.interactive_waiters += 1;
+            while s.busy {
+                s = self.cv.wait(s).unwrap();
+            }
+            s.interactive_waiters -= 1;
+            s.busy = true;
+        } else {
+            while s.busy || s.interactive_waiters > 0 {
+                s = self.cv.wait(s).unwrap();
+            }
+            s.busy = true;
+        }
+        DecodeGuard(self)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct FileStamp {
     dev: u64,
@@ -85,11 +132,6 @@ impl FileStamp {
     }
 }
 
-struct HotFrame {
-    data: Arc<Vec<u8>>,
-    touched: Instant,
-}
-
 type Cell = OnceLock<Result<Source, String>>;
 #[derive(Clone)]
 pub struct Pin {
@@ -107,14 +149,48 @@ impl Pin {
     }
 }
 
-#[derive(Default)]
+struct WriteJob {
+    kind: Kind,
+    key: String,
+    data: Arc<Vec<u8>>,
+}
+
 pub struct Decodes {
     cells: Mutex<HashMap<(String, bool), Weak<Cell>>>,
     stamps: Mutex<HashMap<PathBuf, (FileStamp, String)>>,
-    hot: Mutex<HashMap<String, HotFrame>>,
+    decode_gate: DecodeGate,
+    writer: SyncSender<WriteJob>,
+}
+
+impl Default for Decodes {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Decodes {
+    pub fn new() -> Self {
+        // Single persistent bounded background cache writer (max 2 pending frames)
+        // instead of spawning unbounded OS threads per render.
+        let (tx, rx) = mpsc::sync_channel::<WriteJob>(2);
+        thread::spawn(move || {
+            for job in rx {
+                let _ = job.kind.write(&job.key, &job.data);
+                drop(job);
+            }
+        });
+        Self {
+            cells: Mutex::new(HashMap::new()),
+            stamps: Mutex::new(HashMap::new()),
+            decode_gate: DecodeGate::default(),
+            writer: tx,
+        }
+    }
+
+    fn write_bg(&self, kind: Kind, key: String, data: Arc<Vec<u8>>) {
+        let _ = self.writer.try_send(WriteJob { kind, key, data });
+    }
+
     fn digest_for(&self, path: &Path) -> Result<(String, Option<Vec<u8>>)> {
         let stamp = FileStamp::of(path)?;
         if let Some((prev, digest)) = self.stamps.lock().unwrap().get(path)
@@ -123,49 +199,15 @@ impl Decodes {
             return Ok((digest.clone(), None));
         }
         let bytes = fs::read(path).context("read wallpaper")?;
-        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(&bytes);
+        let digest = hasher.finalize().to_hex().to_string();
         let mut map = self.stamps.lock().unwrap();
         if map.len() > 2048 {
             map.clear();
         }
         map.insert(path.to_path_buf(), (stamp, digest.clone()));
         Ok((digest, Some(bytes)))
-    }
-
-    fn hot_get(&self, key: &str, expected_len: usize) -> Option<Arc<Vec<u8>>> {
-        let mut map = self.hot.lock().unwrap();
-        let entry = map.get_mut(key)?;
-        if entry.data.len() != expected_len {
-            return None;
-        }
-        entry.touched = Instant::now();
-        Some(entry.data.clone())
-    }
-
-    fn hot_put(&self, key: String, data: Arc<Vec<u8>>) {
-        const MAX_FRAMES: usize = 8;
-        const MAX_BYTES: usize = 128 << 20;
-        let mut map = self.hot.lock().unwrap();
-        map.insert(
-            key.clone(),
-            HotFrame {
-                data,
-                touched: Instant::now(),
-            },
-        );
-        while map.len() > MAX_FRAMES
-            || map.values().map(|v| v.data.len()).sum::<usize>() > MAX_BYTES
-        {
-            let Some(oldest) = map
-                .iter()
-                .filter(|(k, _)| **k != key)
-                .min_by_key(|(_, v)| v.touched)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            map.remove(&oldest);
-        }
     }
 
     fn load(
@@ -195,6 +237,8 @@ impl Decodes {
             };
             cell.get_or_init(|| decode::decode(buf, thumb).map_err(|e| format!("{e:#}")));
         }
+        // Release compressed source bytes immediately after decode.
+        *bytes = None;
         let pin = Pin {
             path: path.into(),
             digest: digest.into(),
@@ -207,7 +251,7 @@ impl Decodes {
 
 pub struct Frame {
     pub output: Output,
-    pub data: Arc<Vec<u8>>,
+    pub data: FrameData,
     pub crop: Option<Crop>,
     pub hit: bool,
     pub preview: Option<TempPath>,
@@ -245,6 +289,26 @@ fn preview(size: Size, data: &[u8]) -> Result<TempPath> {
     Ok(path)
 }
 
+fn preview_from_raw(size: Size, raw: &File) -> Result<TempPath> {
+    let path = tempfile::Builder::new()
+        .prefix("preview-")
+        .suffix(".bmp")
+        .tempfile_in(ipc::runtime()?)?
+        .into_temp_path();
+    cache::bmp_from_raw(&path, size, raw)?;
+    Ok(path)
+}
+
+fn cached_frame_data(file: File, writable: bool, [w, h]: Size) -> Result<FrameData> {
+    let pool_size = i32::try_from(w as usize * h as usize * 4 + RAW_HEADER_LEN)?;
+    Ok(FrameData::File {
+        file,
+        offset: RAW_HEADER_LEN as i32,
+        pool_size,
+        writable,
+    })
+}
+
 fn preview_output(req: &Request) -> Result<Output> {
     let thumb = req.op == "thumb";
     let width = req.width.unwrap_or(if thumb { 320 } else { 960 });
@@ -276,6 +340,7 @@ pub fn run(
     let op = req.op.as_str();
     let thumb = op == "thumb";
     let edit = op == "edit_render";
+    let interactive = !matches!(op, "thumb" | "prewarm");
     let mut bytes: Option<Vec<u8>> = None;
     let digest = if let Some(p) = &pin {
         p.digest.clone()
@@ -292,6 +357,8 @@ pub fn run(
         pin: None,
     };
     if op == "edit_begin" {
+        let _gate = pool.decode_gate.lock(true);
+        check()?;
         let pin = pool.load(&req.path, &digest, &mut bytes, false)?;
         let src = pin.source()?;
         product.result["source"] = json!(src.info);
@@ -338,7 +405,7 @@ pub fn run(
                     scale: 1.,
                     aspect: crop::aspect([pw, ph]),
                 },
-                data: Arc::new(Vec::new()),
+                data: FrameData::Empty,
                 crop: None,
                 hit: cached_bmp.is_some(),
                 preview: temp_bmp,
@@ -379,7 +446,14 @@ pub fn run(
     }
     let store = Store::load()?;
     if op.starts_with("crop_") {
-        product.result["crops"]=Value::Array(targets.iter().map(|(name,size)|json!({"output":name,"aspect":crop::aspect(*size),"crop":store.get(&digest,name,*size)})).collect());
+        product.result["crops"] = Value::Array(
+            targets
+                .iter()
+                .map(|(name, size)| {
+                    json!({"output":name,"aspect":crop::aspect(*size),"crop":store.get(&digest,name,*size)})
+                })
+                .collect(),
+        );
         return Ok(product);
     }
     let kind = if thumb { Kind::Thumbs } else { Kind::Frames };
@@ -407,7 +481,20 @@ pub fn run(
             if let Some(p) = Kind::Thumbs.has_bmp(&key, size) {
                 product.frames.push(Frame {
                     output,
-                    data: Arc::new(Vec::new()),
+                    data: FrameData::Empty,
+                    hit: true,
+                    preview: None,
+                    persistent_preview: Some(p),
+                    crop: explicit.or(saved),
+                });
+                continue;
+            }
+            let _gate = pool.decode_gate.lock(false);
+            check()?;
+            if let Some(p) = Kind::Thumbs.has_bmp(&key, size) {
+                product.frames.push(Frame {
+                    output,
+                    data: FrameData::Empty,
                     hit: true,
                     preview: None,
                     persistent_preview: Some(p),
@@ -419,12 +506,13 @@ pub fn run(
                 pin = Some(pool.load(&req.path, &digest, &mut bytes, true)?);
             }
             check()?;
-            let data = render::render(pin.as_ref().unwrap().source()?, size, &req.options, saved)?;
+            let data =
+                render::render(pin.as_ref().unwrap().source()?, size, &req.options, saved)?;
             check()?;
             let bmp_path = Kind::Thumbs.write_bmp(&key, size, &data)?;
             product.frames.push(Frame {
                 output,
-                data: Arc::new(Vec::new()),
+                data: FrameData::Empty,
                 hit: false,
                 preview: None,
                 persistent_preview: Some(bmp_path),
@@ -433,51 +521,90 @@ pub fn run(
             continue;
         }
 
-        let expected_len = size[0] as usize * size[1] as usize * 4;
-        // For `prewarm`, always verify on-disk integrity (supports self-healing corrupt cache files).
-        let ram_hit = if !edit && op != "prewarm" {
-            pool.hot_get(&key, expected_len)
-        } else {
+        // Fast zero-heap path for warm disk cache hits: verify BLAKE3 streaming and
+        // pass the cache file fd directly to wl_shm (zero daemon RSS, zero copy).
+        if !edit && let Some((file, writable)) = kind.open_verified(&key, size) {
+            let bmp = if op == "prepare" && req.preview.unwrap_or(true) {
+                Some(preview_from_raw(size, &file)?)
+            } else {
+                None
+            };
+            let data = if op == "prewarm" {
+                FrameData::Empty
+            } else {
+                cached_frame_data(file, writable, size)?
+            };
+            product.frames.push(Frame {
+                output,
+                data,
+                hit: true,
+                preview: bmp,
+                persistent_preview: None,
+                crop: explicit.or(saved),
+            });
+            continue;
+        }
+
+        // Cold render path: serialize heavy decode + render (skip gate for `edit_render`
+        // since its source is already decoded and pinned).
+        let _gate = if edit {
             None
-        };
-        let (data, hit) = if let Some(ram) = ram_hit {
-            (ram, true)
-        } else if !edit && let Some(disk) = kind.read(&key, size) {
-            let arc = Arc::new(disk);
-            pool.hot_put(key.clone(), arc.clone());
-            (arc, true)
         } else {
-            if pin.is_none() {
-                pin = Some(pool.load(&req.path, &digest, &mut bytes, false)?);
-            }
-            check()?;
-            let rendered =
-                Arc::new(render::render(pin.as_ref().unwrap().source()?, size, &req.options, saved)?);
-            check()?;
-            if !edit {
-                pool.hot_put(key.clone(), rendered.clone());
-                if op == "prewarm" {
-                    kind.write(&key, &rendered)?;
-                } else {
-                    // Persist to SSD off the interactive critical path.
-                    let bg_key = key.clone();
-                    let bg_data = rendered.clone();
-                    thread::spawn(move || {
-                        let _ = kind.write(&bg_key, &bg_data);
-                    });
-                }
-            }
-            (rendered, false)
+            Some(pool.decode_gate.lock(interactive))
         };
+        check()?;
+        if !edit && let Some((file, writable)) = kind.open_verified(&key, size) {
+            let bmp = if op == "prepare" && req.preview.unwrap_or(true) {
+                Some(preview_from_raw(size, &file)?)
+            } else {
+                None
+            };
+            let data = if op == "prewarm" {
+                FrameData::Empty
+            } else {
+                cached_frame_data(file, writable, size)?
+            };
+            product.frames.push(Frame {
+                output,
+                data,
+                hit: true,
+                preview: bmp,
+                persistent_preview: None,
+                crop: explicit.or(saved),
+            });
+            continue;
+        }
+        if pin.is_none() {
+            pin = Some(pool.load(&req.path, &digest, &mut bytes, false)?);
+        }
+        check()?;
+        let rendered = render::render(pin.as_ref().unwrap().source()?, size, &req.options, saved)?;
+        check()?;
         let bmp = if edit || (op == "prepare" && req.preview.unwrap_or(true)) {
-            Some(preview(size, &data)?)
+            Some(preview(size, &rendered)?)
         } else {
             None
+        };
+        let data = match op {
+            "edit_render" => FrameData::Empty,
+            "prewarm" => {
+                kind.write(&key, &rendered)?;
+                FrameData::Empty
+            }
+            "prepare" => match kind.write_and_open(&key, &rendered) {
+                Ok((file, writable)) => cached_frame_data(file, writable, size)?,
+                Err(_) => FrameData::Owned(Arc::new(rendered)),
+            },
+            _ => {
+                let arc = Arc::new(rendered);
+                pool.write_bg(kind, key, arc.clone());
+                FrameData::Owned(arc)
+            }
         };
         product.frames.push(Frame {
             output,
             data,
-            hit,
+            hit: false,
             preview: bmp,
             persistent_preview: None,
             crop: explicit.or(saved),

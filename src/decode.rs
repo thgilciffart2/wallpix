@@ -51,15 +51,25 @@ impl Source {
     }
 
     /// Linearizes ONLY the requested source sub-rectangle `[x0..x0+rw, y0..y0+rh]`
-    /// into linear-light premultiplied `Pixel`s, avoiding allocating or converting
-    /// untouched parts of large (12 MP+) images.
-    pub fn extract_region(&self, x0: u32, y0: u32, rw: u32, rh: u32) -> Vec<Pixel> {
+    /// into `out` as linear-light premultiplied `Pixel`s, reusing `out`'s allocation
+    /// and avoiding converting untouched parts of large (12 MP+) images.
+    pub fn extract_region_into(
+        &self,
+        x0: u32,
+        y0: u32,
+        rw: u32,
+        rh: u32,
+        parallel: bool,
+        out: &mut Vec<Pixel>,
+    ) {
         let sw = self.info.width as usize;
         let x0 = x0 as usize;
         let y0 = y0 as usize;
         let rw = rw as usize;
         let rh = rh as usize;
-        let mut out = vec![[0.0f32; 4]; rw * rh];
+        let total = rw * rh;
+        out.clear();
+        out.resize(total, [0.0f32; 4]);
         if let Some(bytes) = &self.rgba {
             let lut = self.lut.as_ref();
             let row_stride = sw * 4;
@@ -78,7 +88,7 @@ impl Source {
                     }
                 }
             };
-            if rw * rh >= 65_536 {
+            if parallel && total >= 65_536 {
                 out.par_chunks_exact_mut(rw).enumerate().for_each(convert_row);
             } else {
                 out.chunks_exact_mut(rw).enumerate().for_each(convert_row);
@@ -90,7 +100,6 @@ impl Source {
                 dst_row.copy_from_slice(&pixels[start..start + rw]);
             }
         }
-        out
     }
 
     fn from_rgba8(
@@ -143,6 +152,7 @@ impl Source {
                 px
             })
             .collect();
+        drop(rgba);
         colour::convert(&mut pixels, icc.as_deref(), tags)?;
         Ok(Self {
             info,
@@ -332,6 +342,8 @@ fn heif(data: &[u8], thumb: bool) -> Result<Source> {
                         *d = [r, g, b, a];
                     }
                 });
+            // Free libheif's decoded image buffer before running colour conversion.
+            drop(img);
             let tags = info.nclx.unwrap_or((2, 2));
             colour::convert(&mut pixels, icc.as_deref(), tags)?;
             Ok(Source {
@@ -352,6 +364,8 @@ fn heif(data: &[u8], thumb: bool) -> Result<Source> {
                     rgba.extend_from_slice(&row[..row_bytes]);
                 }
             }
+            // Free libheif's decoded image buffer before building Source / colour LUT.
+            drop(img);
             Source::from_rgba8(info, icc, rgba, premult)
         }
     };

@@ -1,4 +1,5 @@
 use crate::{
+    buffer::FrameData,
     ipc::{self, Replies, Request, reply},
     jobs::{self, Decodes, Product, Queue},
     output::{Display, Output},
@@ -100,29 +101,103 @@ impl App {
     fn expire(&mut self) {
         self.held.retain(|_, h| {
             h.touched.elapsed()
-                < Duration::from_secs(if h.product.pin.is_some() { 600 } else { 120 })
+                < Duration::from_secs(if h.product.pin.is_some() { 180 } else { 30 })
         });
     }
     fn hold(&mut self, key: String, held: Held) {
-        self.held.insert(key.clone(), held);
-        while self.held.len() > 64
-            || self
-                .held
-                .values()
-                .map(|v| v.product.frames.iter().map(|f| f.data.len()).sum::<usize>())
-                .sum::<usize>()
-                > 512 << 20
-        {
-            let Some(oldest) = self
+        // Keep only 1 active edit_begin Pin at a time so decoded 12 MP sources never stack.
+        if held.product.pin.is_some() {
+            let stale: Vec<String> = self
                 .held
                 .iter()
-                .filter(|(k, _)| **k != key)
-                .min_by_key(|(_, v)| v.touched)
+                .filter(|(_, v)| v.product.pin.is_some())
                 .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.held.remove(&oldest);
+                .collect();
+            for old in stale {
+                self.held.remove(&old);
+                for p in self.pending.values().filter(|p| p.req.token == old) {
+                    p.stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        // Drop stale previous `prepare` tokens targeting the same or overlapping outputs.
+        if held.req.op == "prepare" {
+            let new_outputs: Vec<&Output> = held.product.frames.iter().map(|f| &f.output).collect();
+            self.held.retain(|_, v| {
+                if v.req.op != "prepare" {
+                    return true;
+                }
+                !(v.req.output == held.req.output
+                    || v.product
+                        .frames
+                        .iter()
+                        .any(|f| new_outputs.contains(&&f.output)))
+            });
+        }
+        self.held.insert(key.clone(), held);
+        // Enforce strict per-category caps:
+        // - at most 2 prepared tokens (<= 32 MB total fallback heap; 0 MB when file-backed)
+        // - at most 4 edit_render temp previews
+        // - at most 8 held entries overall
+        loop {
+            let prepare_count = self.held.values().filter(|v| v.req.op == "prepare").count();
+            let prepare_bytes: usize = self
+                .held
+                .values()
+                .filter(|v| v.req.op == "prepare")
+                .map(|v| {
+                    v.product
+                        .frames
+                        .iter()
+                        .map(|f| f.data.heap_bytes())
+                        .sum::<usize>()
+                })
+                .sum();
+            if prepare_count > 2 || prepare_bytes > (32 << 20) {
+                let Some(oldest) = self
+                    .held
+                    .iter()
+                    .filter(|(k, v)| **k != key && v.req.op == "prepare")
+                    .min_by_key(|(_, v)| v.touched)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.held.remove(&oldest);
+                continue;
+            }
+            let edit_render_count = self
+                .held
+                .values()
+                .filter(|v| v.req.op == "edit_render")
+                .count();
+            if edit_render_count > 4 {
+                let Some(oldest) = self
+                    .held
+                    .iter()
+                    .filter(|(k, v)| **k != key && v.req.op == "edit_render")
+                    .min_by_key(|(_, v)| v.touched)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.held.remove(&oldest);
+                continue;
+            }
+            if self.held.len() > 8 {
+                let Some(oldest) = self
+                    .held
+                    .iter()
+                    .filter(|(k, _)| **k != key)
+                    .min_by_key(|(_, v)| v.touched)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.held.remove(&oldest);
+                continue;
+            }
+            break;
         }
     }
     fn supersede(&self, outputs: &[Output]) {
@@ -168,6 +243,9 @@ impl App {
                 self.snapshot()
             }
             "release" | "edit_cancel" => {
+                if req.op == "release" && req.token.starts_with("cached-") {
+                    return Ok(Some(json!({})));
+                }
                 let held = self.held.get(&req.token).context("unknown token")?;
                 ensure!(
                     req.op != "edit_cancel" || held.product.pin.is_some(),
@@ -287,19 +365,26 @@ impl App {
             "prepare" | "edit_begin" | "thumb" | "edit_render" => {
                 if p.req.op != "prepare" {
                     for f in &mut product.frames {
-                        f.data = Arc::new(Vec::new());
+                        f.data = FrameData::Empty;
                     }
                 }
-                let token = format!("{}-{generation}", std::process::id());
-                result["token"] = json!(token);
-                self.hold(
-                    token,
-                    Held {
-                        req: p.req.clone(),
-                        product,
-                        touched: Instant::now(),
-                    },
-                );
+                let needs_hold = product.pin.is_some()
+                    || p.req.op == "prepare"
+                    || product.frames.iter().any(|f| f.preview.is_some());
+                if needs_hold {
+                    let token = format!("{}-{generation}", std::process::id());
+                    result["token"] = json!(token);
+                    self.hold(
+                        token,
+                        Held {
+                            req: p.req.clone(),
+                            product,
+                            touched: Instant::now(),
+                        },
+                    );
+                } else {
+                    result["token"] = json!(format!("cached-{generation}"));
+                }
             }
             _ => (),
         }

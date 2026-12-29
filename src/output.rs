@@ -147,7 +147,12 @@ impl Display {
             })
             .collect()
     }
-    pub fn attach(&self, q: &QueueHandle<Self>, output: &Output, frame: &[u8]) -> Result<()> {
+    pub fn attach(
+        &self,
+        q: &QueueHandle<Self>,
+        output: &Output,
+        frame: &buffer::FrameData,
+    ) -> Result<()> {
         let m = self
             .monitors
             .get(&output.id)
