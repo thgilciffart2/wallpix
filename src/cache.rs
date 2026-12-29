@@ -47,6 +47,9 @@ impl Kind {
     fn path(self, key: &str) -> Result<PathBuf> {
         Ok(self.dir()?.join(format!("{key}.raw")))
     }
+    pub fn bmp_path(self, key: &str) -> Result<PathBuf> {
+        Ok(self.dir()?.join(format!("{key}.bmp")))
+    }
     pub fn read(self, key: &str, [w, h]: Size) -> Option<Vec<u8>> {
         let f = File::open(self.path(key).ok()?).ok()?;
         let len = w as usize * h as usize * 4;
@@ -64,6 +67,22 @@ impl Kind {
         let _ = f.set_times(FileTimes::new().set_modified(SystemTime::now()));
         Some(data)
     }
+    pub fn has_bmp(self, key: &str, [w, h]: Size) -> Option<PathBuf> {
+        let p = self.bmp_path(key).ok()?;
+        let f = File::open(&p).ok()?;
+        let expected = w as u64 * h as u64 * 4 + 54;
+        if f.metadata().ok()?.len() != expected {
+            return None;
+        }
+        let _ = f.set_times(FileTimes::new().set_modified(SystemTime::now()));
+        Some(p)
+    }
+    pub fn write_bmp(self, key: &str, size: Size, data: &[u8]) -> Result<PathBuf> {
+        let p = self.bmp_path(key)?;
+        bmp(&p, size, data)?;
+        let _ = self.stats(true);
+        Ok(p)
+    }
     pub fn write(self, key: &str, data: &[u8]) -> Result<()> {
         atomic(&self.path(key)?, &[blake3::hash(data).as_bytes(), data])?;
         self.stats(true)?;
@@ -80,7 +99,8 @@ impl Kind {
         if dir.exists() {
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
-                if entry.path().extension().is_none_or(|s| s != "raw") {
+                let ext = entry.path().extension().and_then(|s| s.to_str()).map(str::to_owned);
+                if !matches!(ext.as_deref(), Some("raw" | "bmp")) {
                     continue;
                 }
                 let Ok(m) = entry.metadata() else { continue };

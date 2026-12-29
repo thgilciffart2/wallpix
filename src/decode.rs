@@ -1,14 +1,19 @@
 use crate::{
-    colour::{self, Pixel},
+    colour::{self, MatrixLut, Pixel},
     crop::{Size, validate},
 };
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
-use libheif_rs::{ColorSpace, DecodingOptions, HeifContext, LibHeif, RgbChroma};
-use serde::Serialize;
-use std::{io::Cursor, sync::OnceLock};
+use libheif_rs::{
+    ColorSpace, CompressionFormat, DecodingOptions, HeifContext, LibHeif, RgbChroma,
+};
+use rayon::prelude::*;
+use std::{
+    io::Cursor,
+    sync::{LazyLock, OnceLock},
+};
 
-#[derive(Serialize)]
+#[derive(serde::Serialize)]
 pub struct Info {
     pub width: u32,
     pub height: u32,
@@ -19,53 +24,160 @@ pub struct Info {
     pub embedded: bool,
     pub orientation: u8,
 }
+
 pub struct Source {
     pub info: Info,
     pub rgba: Option<Vec<u8>>,
+    pub lut: Option<MatrixLut>,
+    pub srgb: bool,
     pixels: OnceLock<Vec<Pixel>>,
 }
+
 impl Source {
     pub fn size(&self) -> Size {
         [self.info.width, self.info.height]
     }
+
     pub fn pixels(&self) -> &[Pixel] {
         self.pixels.get_or_init(|| {
-            self.rgba
-                .as_ref()
-                .unwrap()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(colour::srgb8)
-                .collect()
+            let bytes = self.rgba.as_ref().unwrap();
+            let chunks = bytes.as_chunks::<4>().0;
+            if let Some(lut) = &self.lut {
+                chunks.par_iter().map(|p| lut.pixel(p)).collect()
+            } else {
+                chunks.par_iter().map(colour::srgb8).collect()
+            }
         })
     }
-    fn new(info: Info, icc: Option<Vec<u8>>, image: DynamicImage, premult: bool) -> Result<Self> {
-        let tags = info.nclx.unwrap_or((2, 2));
-        if info.bits <= 8 && icc.is_none() && colour::is_srgb(tags) && !premult {
-            return Ok(Self {
-                info,
-                rgba: Some(image.into_rgba8().into_raw()),
-                pixels: OnceLock::new(),
-            });
+
+    /// Linearizes ONLY the requested source sub-rectangle `[x0..x0+rw, y0..y0+rh]`
+    /// into linear-light premultiplied `Pixel`s, avoiding allocating or converting
+    /// untouched parts of large (12 MP+) images.
+    pub fn extract_region(&self, x0: u32, y0: u32, rw: u32, rh: u32) -> Vec<Pixel> {
+        let sw = self.info.width as usize;
+        let x0 = x0 as usize;
+        let y0 = y0 as usize;
+        let rw = rw as usize;
+        let rh = rh as usize;
+        let mut out = vec![[0.0f32; 4]; rw * rh];
+        if let Some(bytes) = &self.rgba {
+            let lut = self.lut.as_ref();
+            let row_stride = sw * 4;
+            let row_off = x0 * 4;
+            let row_len = rw * 4;
+            let convert_row = |(j, dst_row): (usize, &mut [Pixel])| {
+                let start = (y0 + j) * row_stride + row_off;
+                let src_row = bytes[start..start + row_len].as_chunks::<4>().0;
+                if let Some(lut) = lut {
+                    for (d, s) in dst_row.iter_mut().zip(src_row) {
+                        *d = lut.pixel(s);
+                    }
+                } else {
+                    for (d, s) in dst_row.iter_mut().zip(src_row) {
+                        *d = colour::srgb8(s);
+                    }
+                }
+            };
+            if rw * rh >= 65_536 {
+                out.par_chunks_exact_mut(rw).enumerate().for_each(convert_row);
+            } else {
+                out.chunks_exact_mut(rw).enumerate().for_each(convert_row);
+            }
+        } else {
+            let pixels = self.pixels();
+            for (j, dst_row) in out.chunks_exact_mut(rw).enumerate() {
+                let start = (y0 + j) * sw + x0;
+                dst_row.copy_from_slice(&pixels[start..start + rw]);
+            }
         }
+        out
+    }
+
+    fn from_rgba8(
+        info: Info,
+        icc: Option<Vec<u8>>,
+        rgba: Vec<u8>,
+        premult: bool,
+    ) -> Result<Self> {
+        let tags = info.nclx.unwrap_or((2, 2));
+        let is_srgb = icc.is_none() && colour::is_srgb(tags);
+        if !premult {
+            if is_srgb {
+                return Ok(Self {
+                    info,
+                    rgba: Some(rgba),
+                    lut: None,
+                    srgb: true,
+                    pixels: OnceLock::new(),
+                });
+            }
+            if let Some(lut) = MatrixLut::try_from_profile(icc.as_deref(), tags)? {
+                return Ok(Self {
+                    info,
+                    rgba: Some(rgba),
+                    lut: Some(lut),
+                    srgb: false,
+                    pixels: OnceLock::new(),
+                });
+            }
+        }
+        // Fallback for premultiplied alpha or non-matrix 3D-CLUT ICC profiles:
+        // convert to f32 in parallel and run parallel lcms2.
+        let mut pixels: Vec<Pixel> = rgba
+            .as_chunks::<4>()
+            .0
+            .par_iter()
+            .map(|p| {
+                let mut px = [
+                    p[0] as f32 * (1.0 / 255.0),
+                    p[1] as f32 * (1.0 / 255.0),
+                    p[2] as f32 * (1.0 / 255.0),
+                    p[3] as f32 * (1.0 / 255.0),
+                ];
+                if premult && px[3] > 0.0 {
+                    let inv = 1.0 / px[3];
+                    px[0] *= inv;
+                    px[1] *= inv;
+                    px[2] *= inv;
+                }
+                px
+            })
+            .collect();
+        colour::convert(&mut pixels, icc.as_deref(), tags)?;
+        Ok(Self {
+            info,
+            rgba: None,
+            lut: None,
+            srgb: false,
+            pixels: OnceLock::from(pixels),
+        })
+    }
+
+    fn new(info: Info, icc: Option<Vec<u8>>, image: DynamicImage, premult: bool) -> Result<Self> {
+        if info.bits <= 8 {
+            return Self::from_rgba8(info, icc, image.into_rgba8().into_raw(), premult);
+        }
+        let tags = info.nclx.unwrap_or((2, 2));
         let samples = image.into_rgba32f().into_raw();
         let mut pixels: Vec<Pixel> = bytemuck::allocation::try_cast_vec(samples)
             .unwrap_or_else(|(_, v)| bytemuck::cast_slice(&v).to_vec());
         if premult {
-            for p in &mut pixels {
+            pixels.par_iter_mut().for_each(|p| {
                 let a = p[3];
                 if a > 0. {
-                    for v in &mut p[..3] {
-                        *v /= a;
-                    }
+                    let inv = 1.0 / a;
+                    p[0] *= inv;
+                    p[1] *= inv;
+                    p[2] *= inv;
                 }
-            }
+            });
         }
         colour::convert(&mut pixels, icc.as_deref(), tags)?;
         Ok(Self {
             info,
             rgba: None,
+            lut: None,
+            srgb: false,
             pixels: OnceLock::from(pixels),
         })
     }
@@ -115,25 +227,55 @@ pub fn decode(data: &[u8], thumb: bool) -> Result<Source> {
     )
 }
 
+static HAS_FFMPEG_HEVC: LazyLock<bool> = LazyLock::new(|| {
+    let lib = LibHeif::new();
+    lib.decoder_descriptors(16, Some(CompressionFormat::Hevc))
+        .iter()
+        .any(|d| d.id() == "ffmpeg")
+});
+
+fn decode_threads() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 16) as u32)
+        .unwrap_or(4)
+}
+
 fn heif(data: &[u8], thumb: bool) -> Result<Source> {
     let lib = LibHeif::new();
-    let ctx = HeifContext::read_from_bytes(data)?;
+    let mut ctx = HeifContext::read_from_bytes(data)?;
+    let threads = decode_threads();
+    ctx.set_max_decoding_threads(threads);
     let primary = ctx.primary_image_handle()?;
     let thumbnails = primary.number_of_thumbnails();
     let decode_handle = |handle: &libheif_rs::ImageHandle, embedded: bool| -> Result<Source> {
         validate([handle.width(), handle.height()])?;
-        let mut options = DecodingOptions::new().context("libheif options")?;
-        // Apply irot, imir and clap once, before mapping any crop coordinates.
-        options.set_ignore_transformations(false);
-        options.set_convert_hdr_to_8bit(false);
-        options.set_output_image_nclx_profile_passthrough(true);
+        let make_opts = |decoder_id: Option<&str>| -> Result<DecodingOptions> {
+            let mut options = DecodingOptions::new().context("libheif options")?;
+            // Apply irot, imir and clap once, before mapping any crop coordinates.
+            options.set_ignore_transformations(false);
+            options.set_convert_hdr_to_8bit(false);
+            options.set_output_image_nclx_profile_passthrough(true);
+            options.set_num_library_threads(threads);
+            options.set_num_codec_threads(threads);
+            if let Some(id) = decoder_id {
+                let _ = options.set_decoder_id(Some(id));
+            }
+            Ok(options)
+        };
         let high = handle.luma_bits_per_pixel() > 8;
         let chroma = if high {
             RgbChroma::HdrRgbaLe
         } else {
             RgbChroma::Rgba
         };
-        let img = lib.decode(handle, ColorSpace::Rgb(chroma), Some(options))?;
+        let img = if *HAS_FFMPEG_HEVC {
+            match lib.decode(handle, ColorSpace::Rgb(chroma), Some(make_opts(Some("ffmpeg"))?)) {
+                Ok(i) => i,
+                Err(_) => lib.decode(handle, ColorSpace::Rgb(chroma), Some(make_opts(None)?))?,
+            }
+        } else {
+            lib.decode(handle, ColorSpace::Rgb(chroma), Some(make_opts(None)?))?
+        };
         let icc = handle
             .color_profile_raw()
             .or_else(|| img.color_profile_raw())
@@ -162,36 +304,56 @@ fn heif(data: &[u8], thumb: bool) -> Result<Source> {
             embedded,
             orientation: 1,
         };
-        let rows = p.data.chunks_exact(p.stride).take(h as usize);
-        let image = if high {
+        let premult = img.is_premultiplied_alpha() || handle.is_premultiplied_alpha();
+        if high {
             ensure!((9..=16).contains(&bits), "invalid HEIF depth {bits}");
-            let max = ((1u32 << bits) - 1) as f32;
-            let samples = rows
-                .flat_map(|row| {
-                    row[..w as usize * 8]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|v| u16::from_le_bytes([v[0], v[1]]) as f32 / max)
-                })
-                .collect();
-            DynamicImage::ImageRgba32F(
-                image::Rgba32FImage::from_raw(w, h, samples).context("short HEIF plane")?,
-            )
+            let inv_max = 1.0f32 / ((1u32 << bits) - 1) as f32;
+            let row_bytes = w as usize * 8;
+            let stride = p.stride;
+            let h_usize = h as usize;
+            let w_usize = w as usize;
+            let mut pixels = vec![[0.0f32; 4]; w_usize * h_usize];
+            pixels
+                .par_chunks_exact_mut(w_usize)
+                .enumerate()
+                .for_each(|(y, dst_row)| {
+                    let row = &p.data[y * stride..y * stride + row_bytes];
+                    for (d, px) in dst_row.iter_mut().zip(row.as_chunks::<8>().0) {
+                        let mut r = u16::from_le_bytes([px[0], px[1]]) as f32 * inv_max;
+                        let mut g = u16::from_le_bytes([px[2], px[3]]) as f32 * inv_max;
+                        let mut b = u16::from_le_bytes([px[4], px[5]]) as f32 * inv_max;
+                        let a = u16::from_le_bytes([px[6], px[7]]) as f32 * inv_max;
+                        if premult && a > 0.0 {
+                            let inv = 1.0 / a;
+                            r *= inv;
+                            g *= inv;
+                            b *= inv;
+                        }
+                        *d = [r, g, b, a];
+                    }
+                });
+            let tags = info.nclx.unwrap_or((2, 2));
+            colour::convert(&mut pixels, icc.as_deref(), tags)?;
+            Ok(Source {
+                info,
+                rgba: None,
+                lut: None,
+                srgb: false,
+                pixels: OnceLock::from(pixels),
+            })
         } else {
-            let samples = rows
-                .flat_map(|row| row[..w as usize * 4].iter().copied())
-                .collect();
-            DynamicImage::ImageRgba8(
-                image::RgbaImage::from_raw(w, h, samples).context("short HEIF plane")?,
-            )
-        };
-        Source::new(
-            info,
-            icc,
-            image,
-            img.is_premultiplied_alpha() || handle.is_premultiplied_alpha(),
-        )
+            let row_bytes = w as usize * 4;
+            let h_usize = h as usize;
+            let mut rgba = Vec::with_capacity(row_bytes * h_usize);
+            if p.stride == row_bytes {
+                rgba.extend_from_slice(&p.data[..row_bytes * h_usize]);
+            } else {
+                for row in p.data.chunks_exact(p.stride).take(h_usize) {
+                    rgba.extend_from_slice(&row[..row_bytes]);
+                }
+            }
+            Source::from_rgba8(info, icc, rgba, premult)
+        }
     };
     if thumb && thumbnails > 0 {
         let mut ids = vec![0; thumbnails];

@@ -287,7 +287,7 @@ impl App {
             "prepare" | "edit_begin" | "thumb" | "edit_render" => {
                 if p.req.op != "prepare" {
                     for f in &mut product.frames {
-                        f.data = Vec::new();
+                        f.data = Arc::new(Vec::new());
                     }
                 }
                 let token = format!("{}-{generation}", std::process::id());

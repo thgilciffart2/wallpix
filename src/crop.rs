@@ -44,20 +44,69 @@ impl Crop {
         ensure!(
             self.center.iter().all(|x| (0.0..=1.).contains(x))
                 && self.zoom.is_finite()
-                && self.zoom >= 1.,
-            "expected normalized center and zoom >= 1"
+                && (0.05..=32.).contains(&self.zoom),
+            "expected normalized center and zoom in 0.05..=32"
         );
         Ok(self)
     }
-    pub fn rect(self, [w, h]: Size, [dw, dh]: Size) -> Result<Rect> {
-        self.check()?;
+
+    /// Minimum zoom where the entire source image fits inside `[dw, dh]`
+    /// (<= 1.0; equals 1.0 when aspect ratios match).
+    #[cfg(test)]
+    pub fn fit_zoom([w, h]: Size, [dw, dh]: Size) -> f64 {
         let (w, h) = (w as f64, h as f64);
         let ratio = dw as f64 / dh as f64;
-        let cw = w.min(h * ratio) / self.zoom;
-        let ch = h.min(w / ratio) / self.zoom;
-        let x = (self.center[0] * w - cw / 2.).clamp(0., w - cw);
-        let y = (self.center[1] * h - ch / 2.).clamp(0., h - ch);
-        Ok([x, y, cw, ch])
+        let cover_w = w.min(h * ratio);
+        let cover_h = h.min(w / ratio);
+        (cover_w / w).min(cover_h / h)
+    }
+
+    /// Computes `(source_rect, [dst_x, dst_y, dst_w, dst_h])`.
+    /// Supports both zoom >= 1.0 (full-bleed cover/zoomed-in) and
+    /// fit_zoom <= zoom < 1.0 (zoomed-out with background bars).
+    pub fn layout(self, [w, h]: Size, [dw, dh]: Size) -> Result<(Rect, [u32; 4])> {
+        self.check()?;
+        let (sw, sh) = (w as f64, h as f64);
+        let (ow, oh) = (dw as f64, dh as f64);
+        let ratio = ow / oh;
+        let cover_w = sw.min(sh * ratio);
+        let cover_h = sh.min(sw / ratio);
+        let min_zoom = (cover_w / sw).min(cover_h / sh);
+        let z = self.zoom.max(min_zoom);
+        let vw = cover_w / z;
+        let vh = cover_h / z;
+        let vx = if vw <= sw {
+            (self.center[0] * sw - vw / 2.).clamp(0., sw - vw)
+        } else {
+            (sw - vw) / 2.
+        };
+        let vy = if vh <= sh {
+            (self.center[1] * sh - vh / 2.).clamp(0., sh - vh)
+        } else {
+            (sh - vh) / 2.
+        };
+        let sx0 = vx.max(0.);
+        let sy0 = vy.max(0.);
+        let sx1 = (vx + vw).min(sw);
+        let sy1 = (vy + vh).min(sh);
+        let dx0 = (((sx0 - vx) / vw) * ow).round().clamp(0., ow) as u32;
+        let dy0 = (((sy0 - vy) / vh) * oh).round().clamp(0., oh) as u32;
+        let dx1 = (((sx1 - vx) / vw) * ow).round().clamp(0., ow) as u32;
+        let dy1 = (((sy1 - vy) / vh) * oh).round().clamp(0., oh) as u32;
+        Ok((
+            [sx0, sy0, (sx1 - sx0).max(1e-6), (sy1 - sy0).max(1e-6)],
+            [
+                dx0,
+                dy0,
+                dx1.saturating_sub(dx0).max(1),
+                dy1.saturating_sub(dy0).max(1),
+            ],
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn rect(self, src: Size, dst: Size) -> Result<Rect> {
+        Ok(self.layout(src, dst)?.0)
     }
 }
 
@@ -138,7 +187,18 @@ mod tests {
             enabled: true,
         };
         assert_eq!(c.rect([7, 4], [1, 1]).unwrap(), [5., 0., 2., 2.]);
-        assert!(Crop { zoom: 0.9, ..c }.check().is_err());
+        // Zoom out on 3:4 portrait photo in 3:2 landscape screen -> fit_zoom = 0.5
+        assert!((Crop::fit_zoom([3000, 4000], [1500, 1000]) - 0.5).abs() < 1e-9);
+        let (sr, dr) = Crop {
+            center: [0.5, 0.5],
+            zoom: 0.5,
+            enabled: true,
+        }
+        .layout([3000, 4000], [1500, 1000])
+        .unwrap();
+        assert_eq!(sr, [0., 0., 3000., 4000.]);
+        assert_eq!(dr, [375, 0, 750, 1000]);
+        assert!(Crop { zoom: 0.01, ..c }.check().is_err());
         assert!(
             Crop {
                 center: [0., 1.1],

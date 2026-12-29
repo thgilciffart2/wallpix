@@ -1,6 +1,6 @@
 [package]
 name = "wallpix"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Colour-managed Wayland wallpaper daemon and crop renderer"
@@ -15,6 +15,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg","png","
 kamadak-exif = "0.6"
 lcms2 = "6"
 libheif-rs = "3.1"
+rayon = "1"
 rustix = { version = "1", features = ["fs","net","process","event"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,3 +29,5 @@ libc = "0.2"
 
 [profile.release]
 strip = true
+lto = "thin"
+codegen-units = 1

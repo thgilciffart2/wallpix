@@ -53,7 +53,7 @@ fn offline() {
         ["--width", "0"],
         ["--color", "#FF00ZZ"],
         ["--rect", "0,0,33,4"],
-        ["--zoom", "0.5"],
+        ["--zoom", "0.01"],
     ] {
         let out = isolated(BIN, base)
             .args([
@@ -245,7 +245,7 @@ fn mango_ipc() {
         .call(json!({"op":"edit_render","token":session["token"],"center":[0.5,0.5],"zoom":3.0}));
     client.call(json!({"op":"release","token":edit["token"]}));
     client.call(json!({"op":"edit_cancel","token":session["token"]}));
-    assert!(!proxy.exists());
+    assert!(proxy.exists());
     assert_eq!(
         client.call(json!({"op":"cancel","target":"unused"}))["cancelled"],
         0
