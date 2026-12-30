@@ -4,9 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
-use libheif_rs::{
-    ColorSpace, CompressionFormat, DecodingOptions, HeifContext, LibHeif, RgbChroma,
-};
+use libheif_rs::{ColorSpace, CompressionFormat, DecodingOptions, HeifContext, LibHeif, RgbChroma};
 use rayon::prelude::*;
 use std::{
     io::Cursor,
@@ -89,7 +87,9 @@ impl Source {
                 }
             };
             if parallel && total >= 65_536 {
-                out.par_chunks_exact_mut(rw).enumerate().for_each(convert_row);
+                out.par_chunks_exact_mut(rw)
+                    .enumerate()
+                    .for_each(convert_row);
             } else {
                 out.chunks_exact_mut(rw).enumerate().for_each(convert_row);
             }
@@ -102,12 +102,7 @@ impl Source {
         }
     }
 
-    fn from_rgba8(
-        info: Info,
-        icc: Option<Vec<u8>>,
-        rgba: Vec<u8>,
-        premult: bool,
-    ) -> Result<Self> {
+    fn from_rgba8(info: Info, icc: Option<Vec<u8>>, rgba: Vec<u8>, premult: bool) -> Result<Self> {
         let tags = info.nclx.unwrap_or((2, 2));
         let is_srgb = icc.is_none() && colour::is_srgb(tags);
         if !premult {
@@ -279,7 +274,11 @@ fn heif(data: &[u8], thumb: bool) -> Result<Source> {
             RgbChroma::Rgba
         };
         let img = if *HAS_FFMPEG_HEVC {
-            match lib.decode(handle, ColorSpace::Rgb(chroma), Some(make_opts(Some("ffmpeg"))?)) {
+            match lib.decode(
+                handle,
+                ColorSpace::Rgb(chroma),
+                Some(make_opts(Some("ffmpeg"))?),
+            ) {
                 Ok(i) => i,
                 Err(_) => lib.decode(handle, ColorSpace::Rgb(chroma), Some(make_opts(None)?))?,
             }

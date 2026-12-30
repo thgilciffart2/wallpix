@@ -1,12 +1,16 @@
 # Maintainer: thgilciffart <73938431+thgilciffart@users.noreply.github.com>
 pkgname=wallpix
-pkgver=0.1.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Colour-managed Wayland wallpaper daemon and crop renderer"
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url="https://github.com/thgilciffart2/wallpix"
 license=('MIT')
 depends=('wayland' 'libheif' 'libde265' 'lcms2')
+optdepends=(
+    'dav1d: AVIF decoding via libheif'
+    'ffmpeg: faster multi-threaded HEVC decoding via libheif'
+)
 makedepends=('cargo' 'pkgconf')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
@@ -19,6 +23,10 @@ prepare() {
 build() {
     cd "$pkgname-$pkgver"
     cargo build --release --frozen
+    mkdir -p completions
+    ./target/release/wallpix completions bash > completions/wallpix.bash
+    ./target/release/wallpix completions zsh > completions/_wallpix
+    ./target/release/wallpix completions fish > completions/wallpix.fish
 }
 
 check() {
@@ -31,4 +39,9 @@ package() {
     install -Dm755 target/release/wallpix "$pkgdir/usr/bin/wallpix"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 docs/ipc.md "$pkgdir/usr/share/doc/$pkgname/ipc.md"
+    install -Dm644 packaging/systemd/wallpix.service "$pkgdir/usr/lib/systemd/user/wallpix.service"
+    install -Dm644 completions/wallpix.bash "$pkgdir/usr/share/bash-completion/completions/wallpix"
+    install -Dm644 completions/_wallpix "$pkgdir/usr/share/zsh/site-functions/_wallpix"
+    install -Dm644 completions/wallpix.fish "$pkgdir/usr/share/fish/vendor_completions.d/wallpix.fish"
 }

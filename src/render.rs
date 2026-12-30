@@ -22,7 +22,7 @@ pub enum Mode {
     Tile,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub mode: Mode,
@@ -61,15 +61,28 @@ impl Options {
         c.map(Crop::check).transpose()
     }
     pub fn background(&self) -> Result<[u8; 3]> {
-        ensure!(
-            self.color.len() == 7
-                && self.color.starts_with('#')
-                && self.color[1..].bytes().all(|b| b.is_ascii_hexdigit()),
-            "color must be #RRGGBB"
-        );
-        let [_, r, g, b] = u32::from_str_radix(&self.color[1..], 16)?.to_be_bytes();
-        Ok([r, g, b])
+        parse_color(&self.color)
     }
+}
+
+pub fn parse_color(color: &str) -> Result<[u8; 3]> {
+    ensure!(
+        color.len() == 7
+            && color.starts_with('#')
+            && color[1..].bytes().all(|b| b.is_ascii_hexdigit()),
+        "color must be #RRGGBB"
+    );
+    let [_, r, g, b] = u32::from_str_radix(&color[1..], 16)?.to_be_bytes();
+    Ok([r, g, b])
+}
+
+#[cfg(test)]
+pub fn solid(size: Size, color: [u8; 3]) -> Result<Vec<u8>> {
+    crop::validate(size)?;
+    let [w, h] = size;
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    fill_bg(&mut out, [color[2], color[1], color[0], 255]);
+    Ok(out)
 }
 
 #[inline]
@@ -311,7 +324,18 @@ pub fn render(src: &Source, size: Size, opt: &Options, saved: Option<Crop>) -> R
             let by0 = (idx * rows_per_band) as u32;
             let bh = (band_buf.len() / out_stride) as u32;
             render_band(
-                src, rect, dw, dh, by0, bh, w, dx0, bg, true, &mut scratch, band_buf,
+                src,
+                rect,
+                dw,
+                dh,
+                by0,
+                bh,
+                w,
+                dx0,
+                bg,
+                true,
+                &mut scratch,
+                band_buf,
             )?;
         }
     } else {
@@ -491,5 +515,18 @@ mod tests {
             render(&src, [1, 1], &opt, None).unwrap(),
             [188, 0, 188, 255]
         );
+    }
+    #[test]
+    fn solid_color_parsing_and_rendering() {
+        assert_eq!(parse_color("#000000").unwrap(), [0, 0, 0]);
+        assert_eq!(parse_color("#1a2B3c").unwrap(), [0x1a, 0x2b, 0x3c]);
+        assert_eq!(parse_color("#FFFFFF").unwrap(), [255, 255, 255]);
+        for bad in ["", "#fff", "000000", "#12345g", "#1234567", "red"] {
+            assert!(parse_color(bad).is_err(), "expected error for {bad}");
+        }
+        let frame = solid([3, 2], [0x12, 0x34, 0x56]).unwrap();
+        assert_eq!(frame.len(), 3 * 2 * 4);
+        assert_eq!(frame, [0x56, 0x34, 0x12, 255].repeat(6));
+        assert!(solid([0, 2], [0, 0, 0]).is_err());
     }
 }

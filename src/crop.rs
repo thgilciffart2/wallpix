@@ -1,7 +1,11 @@
 use crate::cache::{atomic, xdg};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -120,14 +124,24 @@ pub struct Store(BTreeMap<String, Entries>);
 
 impl Store {
     fn file() -> Result<PathBuf> {
+        Ok(xdg("STATE", ".local/state")?.join("wallpix/crops.json"))
+    }
+    fn legacy_file() -> Result<PathBuf> {
         Ok(xdg("STATE", ".local/state")?.join("genoma/wallpaper_crops.json"))
     }
-    pub fn load() -> Result<Self> {
-        match fs::read(Self::file()?) {
+    fn load_from(primary: &Path, legacy: &Path) -> Result<Self> {
+        match fs::read(primary) {
             Ok(data) => Ok(serde_json::from_slice(&data).context("invalid crop store")?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::read(legacy) {
+                Ok(data) => Ok(serde_json::from_slice(&data).context("invalid crop store")?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+                Err(e) => Err(e.into()),
+            },
             Err(e) => Err(e.into()),
         }
+    }
+    pub fn load() -> Result<Self> {
+        Self::load_from(&Self::file()?, &Self::legacy_file()?)
     }
     pub fn get(&self, key: &str, name: &str, size: Size) -> Option<Crop> {
         let entries = self.0.get(key)?;
@@ -139,16 +153,21 @@ impl Store {
             .or_else(|| entries.aspects.get(&a))
             .copied()
     }
-    pub fn update(key: &str, targets: &[(String, Size)], crop: Option<Crop>) -> Result<()> {
+    fn update_at(
+        primary: &Path,
+        legacy: &Path,
+        key: &str,
+        targets: &[(String, Size)],
+        crop: Option<Crop>,
+    ) -> Result<()> {
         use rustix::fs::{FlockOperation, flock};
-        let file = Self::file()?;
-        fs::create_dir_all(file.parent().unwrap())?;
+        fs::create_dir_all(primary.parent().context("missing parent")?)?;
         let lock = fs::File::options()
             .create(true)
             .append(true)
-            .open(file.with_extension("lock"))?;
+            .open(primary.with_extension("lock"))?;
         flock(&lock, FlockOperation::LockExclusive)?;
-        let mut store = Self::load()?;
+        let mut store = Self::load_from(primary, legacy)?;
         for (name, size) in targets {
             let e = store.0.entry(key.into()).or_default();
             let map = if name == "all" {
@@ -166,7 +185,10 @@ impl Store {
                 store.0.remove(key);
             }
         }
-        atomic(&file, &[&serde_json::to_vec_pretty(&store)?])
+        atomic(primary, &[&serde_json::to_vec_pretty(&store)?])
+    }
+    pub fn update(key: &str, targets: &[(String, Size)], crop: Option<Crop>) -> Result<()> {
+        Self::update_at(&Self::file()?, &Self::legacy_file()?, key, targets, crop)
     }
 }
 
@@ -207,5 +229,66 @@ mod tests {
             .check()
             .is_err()
         );
+    }
+
+    #[test]
+    fn legacy_fallback_and_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("wallpix/crops.json");
+        let legacy = dir.path().join("genoma/wallpaper_crops.json");
+        let existing = Crop {
+            center: [0.25, 0.75],
+            zoom: 1.5,
+            enabled: true,
+        };
+        let mut legacy_store = Store::default();
+        legacy_store
+            .0
+            .entry("img-a".into())
+            .or_default()
+            .aspects
+            .insert("16:9".into(), existing);
+        atomic(
+            &legacy,
+            &[&serde_json::to_vec_pretty(&legacy_store).unwrap()],
+        )
+        .unwrap();
+
+        // Loads transparently from legacy path when wallpix/crops.json is absent.
+        let loaded = Store::load_from(&primary, &legacy).unwrap();
+        assert_eq!(loaded.get("img-a", "DP-1", [1920, 1080]), Some(existing));
+        assert!(!primary.exists());
+
+        // Next update writes to wallpix/crops.json while preserving legacy crops.
+        let added = Crop {
+            center: [0.5, 0.5],
+            zoom: 2.0,
+            enabled: true,
+        };
+        Store::update_at(
+            &primary,
+            &legacy,
+            "img-b",
+            &[("DP-1".into(), [1920, 1080])],
+            Some(added),
+        )
+        .unwrap();
+        assert!(primary.exists());
+        let migrated = Store::load_from(&primary, &legacy).unwrap();
+        assert_eq!(migrated.get("img-a", "DP-1", [1920, 1080]), Some(existing));
+        assert_eq!(migrated.get("img-b", "DP-1", [1920, 1080]), Some(added));
+
+        // Primary takes precedence over legacy once written.
+        Store::update_at(
+            &primary,
+            &legacy,
+            "img-a",
+            &[("all".into(), [1920, 1080])],
+            None,
+        )
+        .unwrap();
+        let after_delete = Store::load_from(&primary, &legacy).unwrap();
+        assert_eq!(after_delete.get("img-a", "DP-1", [1920, 1080]), None);
+        assert_eq!(after_delete.get("img-b", "DP-1", [1920, 1080]), Some(added));
     }
 }

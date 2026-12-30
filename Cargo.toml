@@ -1,6 +1,6 @@
 [package]
 name = "wallpix"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Colour-managed Wayland wallpaper daemon and crop renderer"
@@ -10,6 +10,7 @@ anyhow = "1"
 blake3 = { version = "1", features = ["rayon"] }
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 fast_image_resize = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg","png","webp"] }
 kamadak-exif = "0.6"

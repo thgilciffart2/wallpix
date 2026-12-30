@@ -415,7 +415,12 @@ mod tests {
             let b = th.to_bits();
             for d in -4i32..=4i32 {
                 let x = f32::from_bits(b.wrapping_add_signed(d));
-                assert_eq!(encode(x), encode_ref(x), "mismatch at {x} (bits={:#x})", x.to_bits());
+                assert_eq!(
+                    encode(x),
+                    encode_ref(x),
+                    "mismatch at {x} (bits={:#x})",
+                    x.to_bits()
+                );
             }
         }
         for i in 0..=100_000 {

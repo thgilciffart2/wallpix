@@ -13,6 +13,7 @@ use wayland_client::{
 pub enum FrameData {
     Empty,
     Owned(Arc<Vec<u8>>),
+    Solid([u8; 3]),
     /// Verified on-disk cache file whose XRGB8888 pixels begin at `offset`.
     File {
         file: File,
@@ -26,7 +27,7 @@ impl FrameData {
     pub fn heap_bytes(&self) -> usize {
         match self {
             Self::Owned(v) => v.len(),
-            Self::Empty | Self::File { .. } => 0,
+            Self::Empty | Self::Solid(_) | Self::File { .. } => 0,
         }
     }
 }
@@ -42,15 +43,28 @@ pub fn create(
             let mut file = File::from(memfd_create(c"wallpix", MemfdFlags::CLOEXEC)?);
             file.write_all(bytes)?;
             let pool = shm.create_pool(file.as_fd(), i32::try_from(bytes.len())?, q, ());
-            let buffer = pool.create_buffer(
-                0,
-                w as i32,
-                h as i32,
-                4 * w as i32,
-                Format::Xrgb8888,
-                q,
-                (),
-            );
+            let buffer =
+                pool.create_buffer(0, w as i32, h as i32, 4 * w as i32, Format::Xrgb8888, q, ());
+            pool.destroy();
+            Ok(buffer)
+        }
+        FrameData::Solid([r, g, b]) => {
+            let pixel = [*b, *g, *r, 255];
+            let total = w as usize * h as usize * 4;
+            let mut mem = File::from(memfd_create(c"wallpix", MemfdFlags::CLOEXEC)?);
+            let mut chunk = [0u8; 32768];
+            for px in chunk.as_chunks_mut::<4>().0 {
+                *px = pixel;
+            }
+            let mut remaining = total;
+            while remaining > 0 {
+                let want = chunk.len().min(remaining);
+                mem.write_all(&chunk[..want])?;
+                remaining -= want;
+            }
+            let pool = shm.create_pool(mem.as_fd(), i32::try_from(total)?, q, ());
+            let buffer =
+                pool.create_buffer(0, w as i32, h as i32, 4 * w as i32, Format::Xrgb8888, q, ());
             pool.destroy();
             Ok(buffer)
         }
@@ -89,15 +103,8 @@ pub fn create(
                 remaining -= n;
             }
             let pool = shm.create_pool(mem.as_fd(), i32::try_from(pixel_len)?, q, ());
-            let buffer = pool.create_buffer(
-                0,
-                w as i32,
-                h as i32,
-                4 * w as i32,
-                Format::Xrgb8888,
-                q,
-                (),
-            );
+            let buffer =
+                pool.create_buffer(0, w as i32, h as i32, 4 * w as i32, Format::Xrgb8888, q, ());
             pool.destroy();
             Ok(buffer)
         }

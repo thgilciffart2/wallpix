@@ -46,8 +46,7 @@ impl Queue {
                         let mut tasks = pool.tasks.lock().unwrap();
                         loop {
                             let max_p = if interactive_only { 2 } else { 3 };
-                            if let Some(job) =
-                                tasks[..max_p].iter_mut().find_map(|q| q.pop_front())
+                            if let Some(job) = tasks[..max_p].iter_mut().find_map(|q| q.pop_front())
                             {
                                 break job;
                             }
@@ -391,7 +390,11 @@ pub fn run(
             let proxy_str = temp_bmp
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
-                .or_else(|| cached_bmp.as_ref().map(|p| p.to_string_lossy().into_owned()))
+                .or_else(|| {
+                    cached_bmp
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                })
                 .unwrap_or_default();
             product.result["proxy"] = json!(proxy_str);
             product.result["proxy_size"] = json!([pw, ph]);
@@ -506,8 +509,7 @@ pub fn run(
                 pin = Some(pool.load(&req.path, &digest, &mut bytes, true)?);
             }
             check()?;
-            let data =
-                render::render(pin.as_ref().unwrap().source()?, size, &req.options, saved)?;
+            let data = render::render(pin.as_ref().unwrap().source()?, size, &req.options, saved)?;
             check()?;
             let bmp_path = Kind::Thumbs.write_bmp(&key, size, &data)?;
             product.frames.push(Frame {

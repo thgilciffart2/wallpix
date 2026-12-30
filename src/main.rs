@@ -9,6 +9,7 @@ mod ipc;
 mod jobs;
 mod output;
 mod render;
+mod state;
 
 #[cfg(target_env = "gnu")]
 fn tune_allocator() {

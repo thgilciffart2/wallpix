@@ -1,8 +1,11 @@
 use crate::{
     buffer::FrameData,
+    crop,
     ipc::{self, Replies, Request, reply},
     jobs::{self, Decodes, Product, Queue},
     output::{Display, Output},
+    render::{self, Options},
+    state::{Entry, State},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
@@ -10,6 +13,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     os::fd::OwnedFd,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -41,6 +45,15 @@ struct Pending {
     stop: Arc<AtomicBool>,
     outputs: Vec<Output>,
     start: Instant,
+    persist: bool,
+    restore_batch: Option<u64>,
+}
+struct RestoreBatch {
+    id: Value,
+    tx: Replies,
+    remaining: usize,
+    restored: Vec<String>,
+    skipped: Vec<Value>,
 }
 struct Held {
     req: Request,
@@ -53,11 +66,27 @@ struct App {
     decodes: Arc<Decodes>,
     outputs: Vec<Output>,
     current: BTreeMap<String, Value>,
-    settings: HashMap<String, Request>,
+    settings: HashMap<String, Entry>,
     subscribers: Vec<Replies>,
     generation: u64,
     pending: BTreeMap<u64, Pending>,
+    restores: BTreeMap<u64, RestoreBatch>,
     held: BTreeMap<String, Held>,
+}
+fn set_request(output: String, path: String, options: Options) -> Request {
+    Request {
+        op: "set".into(),
+        id: Value::Null,
+        path,
+        output,
+        token: String::new(),
+        target: Value::Null,
+        width: None,
+        height: None,
+        enabled: None,
+        preview: None,
+        options,
+    }
 }
 struct Screen<'a> {
     display: &'a Display,
@@ -73,7 +102,7 @@ impl App {
         v["event"] = json!(event);
         self.subscribers.retain(|tx| tx.try_send(v.clone()).is_ok());
     }
-    fn refresh(&mut self, outputs: Vec<Output>) {
+    fn refresh(&mut self, outputs: Vec<Output>, screen: &Screen) {
         if outputs == self.outputs {
             return;
         }
@@ -86,15 +115,27 @@ impl App {
         self.notify("outputs");
         for o in outputs {
             if !old.contains(&o)
-                && let Some(mut req) = self
+                && let Some(entry) = self
                     .settings
                     .get(&o.name)
                     .or_else(|| self.settings.get("all"))
                     .cloned()
             {
-                req.output = o.name;
-                req.id = Value::Null;
-                let _ = self.submit(req, mpsc::sync_channel(1).0);
+                match entry {
+                    Entry::Set { path, options } => {
+                        if Path::new(&path).is_file() {
+                            let req = set_request(o.name, path, options);
+                            let _ = self.submit(req, mpsc::sync_channel(1).0, false, None);
+                        } else {
+                            eprintln!("wallpix: skipping missing wallpaper for {}: {path}", o.name);
+                        }
+                    }
+                    Entry::Clear { color } => {
+                        if let Err(e) = self.apply_clear(screen, &o.name, &color, false) {
+                            eprintln!("wallpix: failed to restore color for {}: {e:#}", o.name);
+                        }
+                    }
+                }
             }
         }
     }
@@ -207,7 +248,68 @@ impl App {
             }
         }
     }
-    fn present(&mut self, screen: &Screen, req: &Request, product: &Product) -> Result<()> {
+    fn record_setting(&mut self, output: &str, entry: Entry) {
+        if output == "all" {
+            self.settings.clear();
+            self.settings.insert("all".into(), entry.clone());
+        } else {
+            self.settings.insert(output.into(), entry.clone());
+        }
+        if let Err(e) = State::record(output, entry) {
+            eprintln!("wallpix: failed to save state: {e:#}");
+        }
+    }
+    fn apply_clear(
+        &mut self,
+        screen: &Screen,
+        target: &str,
+        color: &str,
+        persist: bool,
+    ) -> Result<Vec<String>> {
+        let rgb = render::parse_color(color)?;
+        let outputs: Vec<_> = self
+            .outputs
+            .iter()
+            .filter(|o| target == "all" || target == o.name)
+            .cloned()
+            .collect();
+        ensure!(!outputs.is_empty(), "no matching output");
+        self.supersede(&outputs);
+        for o in &outputs {
+            crop::validate(o.size())?;
+            screen.display.attach(screen.q, o, &FrameData::Solid(rgb))?;
+        }
+        screen.conn.flush()?;
+        if persist {
+            self.record_setting(
+                target,
+                Entry::Clear {
+                    color: color.to_owned(),
+                },
+            );
+        }
+        let mut names = Vec::with_capacity(outputs.len());
+        for o in &outputs {
+            self.current.insert(
+                o.name.clone(),
+                json!({
+                    "color": color,
+                    "width": o.width,
+                    "height": o.height,
+                }),
+            );
+            names.push(o.name.clone());
+        }
+        self.notify("changed");
+        Ok(names)
+    }
+    fn present(
+        &mut self,
+        screen: &Screen,
+        req: &Request,
+        product: &Product,
+        persist: bool,
+    ) -> Result<()> {
         ensure!(
             product
                 .frames
@@ -219,15 +321,17 @@ impl App {
             screen.display.attach(screen.q, &f.output, &f.data)?;
         }
         screen.conn.flush()?;
-        let mut settings = req.clone();
-        settings.op = "set".into();
-        if req.output == "all" {
-            self.settings.clear();
-            self.settings.insert("all".into(), settings.clone());
+        if persist {
+            self.record_setting(
+                &req.output,
+                Entry::Set {
+                    path: req.path.clone(),
+                    options: req.options.clone(),
+                },
+            );
         }
         for f in &product.frames {
             let name = &f.output.name;
-            self.settings.insert(name.clone(), settings.clone());
             self.current.insert(name.clone(),json!({"path":req.path,"digest":product.result["digest"],"mode":req.options.mode,
                 "color":req.options.color,"crop":f.crop,"rect":req.options.rect,"width":f.output.width,"height":f.output.height}));
         }
@@ -281,19 +385,99 @@ impl App {
                     .map(|f| f.output.clone())
                     .collect();
                 self.supersede(&outputs);
-                self.present(screen, &held.req, &held.product)?;
+                self.present(screen, &held.req, &held.product, true)?;
                 self.snapshot()
+            }
+            "clear" => {
+                let cleared = self.apply_clear(screen, &req.output, &req.options.color, true)?;
+                let mut snap = self.snapshot();
+                snap["color"] = json!(req.options.color);
+                snap["cleared"] = json!(cleared);
+                snap
+            }
+            "restore" => {
+                let state = State::load()?;
+                let outputs: Vec<_> = self
+                    .outputs
+                    .iter()
+                    .filter(|o| req.output == "all" || req.output == o.name)
+                    .cloned()
+                    .collect();
+                ensure!(!outputs.is_empty(), "no matching output");
+                if req.output == "all" {
+                    self.settings = state.outputs.clone().into_iter().collect();
+                } else if let Some(entry) = state.entry_for(&req.output) {
+                    self.settings.insert(req.output.clone(), entry.clone());
+                }
+                self.generation += 1;
+                let batch_id = self.generation;
+                let mut batch = RestoreBatch {
+                    id: req.id.clone(),
+                    tx: tx.clone(),
+                    remaining: 0,
+                    restored: Vec::new(),
+                    skipped: Vec::new(),
+                };
+                for o in outputs {
+                    let Some(entry) = state.entry_for(&o.name).cloned() else {
+                        continue;
+                    };
+                    match entry {
+                        Entry::Clear { color } => {
+                            match self.apply_clear(screen, &o.name, &color, false) {
+                                Ok(_) => batch.restored.push(o.name),
+                                Err(e) => batch
+                                    .skipped
+                                    .push(json!({"output": o.name, "error": format!("{e:#}")})),
+                            }
+                        }
+                        Entry::Set { path, options } => {
+                            if !Path::new(&path).is_file() {
+                                batch.skipped.push(json!({
+                                    "output": o.name,
+                                    "path": path,
+                                    "error": "file not found",
+                                }));
+                                continue;
+                            }
+                            let sub = set_request(o.name.clone(), path.clone(), options);
+                            match self.submit(sub, mpsc::sync_channel(1).0, false, Some(batch_id)) {
+                                Ok(()) => batch.remaining += 1,
+                                Err(e) => batch.skipped.push(json!({
+                                    "output": o.name,
+                                    "path": path,
+                                    "error": format!("{e:#}"),
+                                })),
+                            }
+                        }
+                    }
+                }
+                if batch.remaining == 0 {
+                    let mut snap = self.snapshot();
+                    snap["restored"] = json!(batch.restored);
+                    snap["skipped"] = json!(batch.skipped);
+                    snap
+                } else {
+                    self.restores.insert(batch_id, batch);
+                    return Ok(None);
+                }
             }
             "set" | "prepare" | "prewarm" | "thumb" | "edit_begin" | "edit_render" | "crop_get"
             | "crop_set" | "crop_delete" => {
-                self.submit(req, tx.clone())?;
+                self.submit(req, tx.clone(), true, None)?;
                 return Ok(None);
             }
             _ => bail!("unknown operation"),
         };
         Ok(Some(result))
     }
-    fn submit(&mut self, mut req: Request, tx: Replies) -> Result<()> {
+    fn submit(
+        &mut self,
+        mut req: Request,
+        tx: Replies,
+        persist: bool,
+        restore_batch: Option<u64>,
+    ) -> Result<()> {
         ensure!(self.pending.len() < 128, "queue full");
         let mut pin = None;
         if req.op == "edit_render" {
@@ -338,6 +522,8 @@ impl App {
                 stop: stop.clone(),
                 outputs: outputs.clone(),
                 start: Instant::now(),
+                persist,
+                restore_batch,
             },
         );
         let decodes = self.decodes.clone();
@@ -361,7 +547,7 @@ impl App {
         let mut product = product?;
         let mut result = product.result.clone();
         match p.req.op.as_str() {
-            "set" => self.present(screen, &p.req, &product)?,
+            "set" => self.present(screen, &p.req, &product, p.persist)?,
             "prepare" | "edit_begin" | "thumb" | "edit_render" => {
                 if p.req.op != "prepare" {
                     for f in &mut product.frames {
@@ -405,14 +591,70 @@ impl App {
             Event::Complete(g, result) => {
                 if let Some(p) = self.pending.remove(&g) {
                     let result = self.finish(g, &p, result, screen);
-                    reply(&p.tx, &p.req.id, result);
+                    if let Some(bid) = p.restore_batch {
+                        let done = if let Some(batch) = self.restores.get_mut(&bid) {
+                            match result {
+                                Ok(_) => batch.restored.push(p.req.output.clone()),
+                                Err(e) => batch.skipped.push(json!({
+                                    "output": p.req.output,
+                                    "path": p.req.path,
+                                    "error": format!("{e:#}"),
+                                })),
+                            }
+                            batch.remaining -= 1;
+                            batch.remaining == 0
+                        } else {
+                            false
+                        };
+                        if done && let Some(batch) = self.restores.remove(&bid) {
+                            let mut snap = self.snapshot();
+                            snap["restored"] = json!(batch.restored);
+                            snap["skipped"] = json!(batch.skipped);
+                            reply(&batch.tx, &batch.id, Ok(snap));
+                        }
+                    } else {
+                        reply(&p.tx, &p.req.id, result);
+                    }
                 }
             }
         }
     }
 }
 
-pub fn run() -> Result<()> {
+fn load_saved_settings() -> HashMap<String, Entry> {
+    match State::load() {
+        Ok(state) => state
+            .outputs
+            .into_iter()
+            .filter(|(name, entry)| match entry {
+                Entry::Set { path, options } => {
+                    if !Path::new(path).is_file() {
+                        eprintln!("wallpix: skipping missing state image for {name}: {path}");
+                        return false;
+                    }
+                    if let Err(e) = options.explicit().and_then(|_| options.background()) {
+                        eprintln!("wallpix: skipping invalid state options for {name}: {e:#}");
+                        return false;
+                    }
+                    true
+                }
+                Entry::Clear { color } => {
+                    if let Err(e) = render::parse_color(color) {
+                        eprintln!("wallpix: skipping invalid state color for {name}: {e:#}");
+                        return false;
+                    }
+                    true
+                }
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("wallpix: failed to load saved state: {e:#}");
+            HashMap::new()
+        }
+    }
+}
+
+pub fn run(restore: bool) -> Result<()> {
     let (_guard, listener) = ipc::bind()?;
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<Display>();
@@ -428,16 +670,22 @@ pub fn run() -> Result<()> {
         tx,
         wake: wake.clone(),
     };
+    let settings = if restore {
+        load_saved_settings()
+    } else {
+        HashMap::new()
+    };
     let mut app = App {
         bus: bus.clone(),
         pool: Queue::start(),
         decodes: Arc::default(),
         outputs: vec![],
         current: BTreeMap::new(),
-        settings: HashMap::new(),
+        settings,
         subscribers: vec![],
         generation: 0,
         pending: BTreeMap::new(),
+        restores: BTreeMap::new(),
         held: BTreeMap::new(),
     };
     ipc::serve(listener, move |req, tx| {
@@ -447,7 +695,7 @@ pub fn run() -> Result<()> {
     loop {
         queue.dispatch_pending(&mut display)?;
         display.init(&q)?;
-        app.refresh(display.outputs());
+        let outputs = display.outputs();
         let held = app.held.len();
         app.expire();
         let screen = Screen {
@@ -455,6 +703,7 @@ pub fn run() -> Result<()> {
             q: &q,
             conn: &conn,
         };
+        app.refresh(outputs, &screen);
         for event in rx.try_iter() {
             reclaim |= matches!(event, Event::Complete(..));
             app.process(event, &screen);
